@@ -1750,6 +1750,10 @@ class KVCacheConfigurator:
             ),
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
             max_verify_batch_size=max_verify_batch_size(max_num_reqs),
+            enable_flashinfer_gdn_tree_verify=(
+                get_exec().mamba.enable_flashinfer_gdn_tree_verify
+                and self.hybrid_gdn_config is not None
+            ),
         )
         return req_to_token_pool
 
@@ -1821,6 +1825,10 @@ class KVCacheConfigurator:
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
             ),
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
+            enable_flashinfer_gdn_tree_verify=(
+                get_exec().mamba.enable_flashinfer_gdn_tree_verify
+                and self.hybrid_gdn_config is not None
+            ),
         )
         return req_to_token_pool
 
