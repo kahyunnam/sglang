@@ -1008,11 +1008,7 @@ def _verify_commit_step_indices(
 def flashinfer_accept_paths(
     accept_index: torch.Tensor, bs: int, draft_token_num: int
 ) -> torch.Tensor:
-    """Per-request draft rows for ``gated_delta_rule_replayssm_commit``.
-
-    ``accept_index`` is ``[bs, tree_depth]`` of global node ids, -1 padded;
-    the commit wants ``[bs, T]`` rows local to each request, read only below
-    ``accept_lens``, so the padding value does not matter."""
+    """[bs, T] request-local draft rows from ``accept_index`` ([bs, depth] global node ids, -1 padded)."""
     depth = min(accept_index.shape[1], draft_token_num)
     offsets = torch.arange(
         0,
@@ -1028,6 +1024,83 @@ def flashinfer_accept_paths(
         torch.int32
     )
     return accept_paths
+
+
+def _commit_flashinfer_tree_verify(
+    *,
+    model_runner,
+    mamba_pool,
+    batch: ScheduleBatch,
+    accept_lens: torch.Tensor,
+    accept_index: torch.Tensor,
+    draft_token_num: int,
+    last_correct_step_indices: torch.Tensor,
+    mamba_steps_to_track: Optional[torch.Tensor],
+    state_slots: Optional[ForwardStateSlots],
+    src_indices_raw: Optional[torch.Tensor],
+) -> None:
+    """Fold the accepted root-to-node path of the FlashInfer verify windows into
+    ``temporal`` and roll the conv windows back."""
+    from flashinfer.gdn_decode import gated_delta_rule_replayssm_commit
+
+    from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+        fused_conv_window_scatter_with_mask,
+    )
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        commit_ple_states_after_verify,
+    )
+
+    bs = accept_lens.shape[0]
+    if state_slots is None:
+        state_slots = model_runner.attn_backend.forward_state_slots(
+            bs, batch.mamba_track_indices
+        )
+    working = state_slots.working[:bs]
+    track = None if batch.mamba_track_indices is None else state_slots.track[:bs]
+    spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
+    gated_delta_rule_replayssm_commit(
+        spec_state.temporal,
+        spec_state.fi_replayssm_rawv,
+        spec_state.fi_replayssm_rawk,
+        spec_state.fi_replayssm_g,
+        spec_state.fi_replayssm_beta,
+        working.to(torch.int32),
+        accept_lens.to(torch.int32),
+        flashinfer_accept_paths(accept_index, bs, draft_token_num),
+        track_state_indices=None if track is None else track.to(torch.int32),
+        track_steps=(
+            None
+            if mamba_steps_to_track is None
+            else mamba_steps_to_track.to(torch.int32)
+        ),
+        null_block_id=-1,
+    )
+    for conv_states, interm_conv in zip(
+        spec_state.conv, spec_state.intermediate_conv_window
+    ):
+        fused_conv_window_scatter_with_mask(
+            conv_states,
+            interm_conv,
+            working,
+            last_correct_step_indices,
+            src_indices_raw,
+        )
+        if track is not None:
+            fused_conv_window_scatter_with_mask(
+                conv_states,
+                interm_conv,
+                track,
+                mamba_steps_to_track,
+                src_indices_raw,
+            )
+    commit_ple_states_after_verify(
+        model_runner.token_to_kv_pool.layer_router,
+        working,
+        last_correct_step_indices,
+        track,
+        mamba_steps_to_track,
+        src_indices_raw,
+    )
 
 
 def commit_mamba_states_after_verify(
@@ -1126,66 +1199,19 @@ def commit_mamba_states_after_verify(
         if batch.mamba_track_indices is not None:
             replay_track_indices = state_slots.track[:bs]
 
-    # FlashInfer ReplaySSM (--enable-flashinfer-gdn-tree-verify): verify wrote the
-    # per-slot windows; fold the accepted root-to-node path into `temporal`.
-    if mamba_pool is not None and getattr(mamba_pool, "fi_tree_verify", False):
-        if batch.forward_mode.is_idle() or accept_index.numel() == 0:
-            return
-        from flashinfer.gdn_decode import gated_delta_rule_replayssm_commit
-
-        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
-            fused_conv_window_scatter_with_mask,
+    if mamba_pool is not None and mamba_pool.fi_tree_verify:
+        _commit_flashinfer_tree_verify(
+            model_runner=model_runner,
+            mamba_pool=mamba_pool,
+            batch=batch,
+            accept_lens=accept_lens,
+            accept_index=accept_index,
+            draft_token_num=draft_token_num,
+            last_correct_step_indices=last_correct_step_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            state_slots=state_slots,
+            src_indices_raw=src_indices_raw,
         )
-
-        spec_state = req_pool.get_speculative_mamba2_params_all_layers()
-        state_batch_indices = req_pool.get_mamba_indices(batch.req_pool_indices[:bs])
-        if prepared_step_indices is None:
-            last_correct_step_indices, mamba_steps_to_track = (
-                _verify_commit_step_indices(
-                    batch=batch,
-                    accept_index=accept_index,
-                    accept_lens=accept_lens,
-                    draft_token_num=draft_token_num,
-                )
-            )
-        else:
-            last_correct_step_indices, mamba_steps_to_track = prepared_step_indices
-        accept_paths = flashinfer_accept_paths(accept_index, bs, draft_token_num)
-        track_indices = batch.mamba_track_indices
-        gated_delta_rule_replayssm_commit(
-            spec_state.temporal,
-            spec_state.fi_replayssm_rawv,
-            spec_state.fi_replayssm_rawk,
-            spec_state.fi_replayssm_g,
-            spec_state.fi_replayssm_beta,
-            state_batch_indices.to(torch.int32),
-            accept_lens.to(torch.int32),
-            accept_paths,
-            track_state_indices=(
-                track_indices.to(torch.int32) if track_indices is not None else None
-            ),
-            track_steps=(
-                mamba_steps_to_track.to(torch.int32)
-                if mamba_steps_to_track is not None
-                else None
-            ),
-            null_block_id=-1,
-        )
-        fused_conv_window_scatter_with_mask(
-            spec_state.conv[0],
-            spec_state.intermediate_conv_window[0],
-            state_batch_indices,
-            last_correct_step_indices,
-            src_indices_raw,
-        )
-        if track_indices is not None:
-            fused_conv_window_scatter_with_mask(
-                spec_state.conv[0],
-                spec_state.intermediate_conv_window[0],
-                track_indices,
-                mamba_steps_to_track,
-                src_indices_raw,
-            )
         return
 
     # Fold-every-commit: replay the accepted prefix from the ring into

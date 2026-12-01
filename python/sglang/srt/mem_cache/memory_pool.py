@@ -191,6 +191,7 @@ def spec_intermediate_bytes_per_req(
     *,
     speculative_eagle_topk: Optional[int] = None,
     enable_linear_lossless_verify: bool = False,
+    enable_flashinfer_gdn_tree_verify: bool = False,
 ) -> int:
     """Bytes of per-request target-verify scratch that MambaPool really allocates.
 
@@ -223,7 +224,14 @@ def spec_intermediate_bytes_per_req(
         conv_numel = sum(dim * width * d for dim, width in shape.conv)
 
     hv, v_dim, k_dim = shape.temporal
-    if enable_linear_lossless_verify:
+    if enable_flashinfer_gdn_tree_verify:
+        # bf16 raw v and k windows plus fp32 g and beta per draft step.
+        ssm_bytes = (
+            hv * v_dim * d * 2
+            + shape.num_k_heads_per_tp * k_dim * d * 2
+            + 2 * hv * d * 4
+        )
+    elif enable_linear_lossless_verify:
         # fp32 (u, k, g) tuples regardless of the state dtype.
         ssm_bytes = hv * (v_dim + k_dim + 1) * d * torch.float32.itemsize
     else:

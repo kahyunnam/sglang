@@ -2079,12 +2079,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def _flashinfer_tree_parents(
         self, retrieve_parent_token: torch.Tensor, B: int, T: int
     ) -> torch.Tensor:
-        """int32 [B, T] parents with the root at -1, built once per forward.
-
-        The conv kernel of the first GDN layer fills ``retrieve_parent_token``
-        (root parent 0); the cache is cleared by the per-forward metadata hooks,
-        so the copy runs in the first GDN layer of every forward, including the
-        captured one, and later layers reuse it."""
+        """int32 [B, T] parents with the root at -1, copied once per forward (cleared by the metadata hooks, so a captured graph records the copy)."""
         cached = self._fi_tree_parents_cache
         if cached is not None and cached[0] is retrieve_parent_token:
             return cached[1]
@@ -2110,10 +2105,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         draft_token_num: int,
         retrieve_parent_token: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        """FlashInfer ReplaySSM verify (chain or EAGLE tree) against the frozen
-        fp32 checkpoint. Writes this window's raw inputs to the per-slot
-        ``fi_replayssm_*`` windows; ``gated_delta_rule_replayssm_commit`` folds
-        the accepted path in at commit (spec_utils.commit_mamba_states_after_verify)."""
+        """FlashInfer ReplaySSM verify against the frozen fp32 checkpoint; writes the per-slot ``fi_replayssm_*`` windows that the commit folds."""
         from flashinfer.gdn_decode import gated_delta_rule_mtp
 
         H, K = layer.num_k_heads, layer.head_k_dim

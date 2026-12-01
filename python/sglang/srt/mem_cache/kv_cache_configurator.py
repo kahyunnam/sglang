@@ -3675,6 +3675,7 @@ class KVCacheConfigurator:
             get_spec().speculative_eagle_topk == 1
             and not mamba.enable_linear_replayssm
             and not mamba.enable_linear_replayssm_spec
+            and not mamba.enable_flashinfer_gdn_tree_verify
             # Only the Triton verify kernel writes the tuples.
             and resolve_linear_attn_verify_backend().is_triton()
             and not get_memory().enable_unified_memory
@@ -3694,7 +3695,11 @@ class KVCacheConfigurator:
         difference as idle memory instead of KV cache, so ask memory_pool, which
         owns the allocation, for the real size.
         """
-        if not self._linear_lossless_verify_enabled():
+        flashinfer_tree = (
+            get_exec().mamba.enable_flashinfer_gdn_tree_verify
+            and self.hybrid_gdn_config is not None
+        )
+        if not (flashinfer_tree or self._linear_lossless_verify_enabled()):
             return stage_per_req * n_slots * get_spec().speculative_num_draft_tokens
         per_req = spec_intermediate_bytes_per_req(
             self.mambaish_config.mamba2_cache_params,
@@ -3702,7 +3707,8 @@ class KVCacheConfigurator:
             max_speculative_num_draft_tokens()
             or get_spec().speculative_num_draft_tokens,
             speculative_eagle_topk=get_spec().speculative_eagle_topk,
-            enable_linear_lossless_verify=True,
+            enable_linear_lossless_verify=not flashinfer_tree,
+            enable_flashinfer_gdn_tree_verify=flashinfer_tree,
         )
         return int(per_req * pp_layer_scale) * n_slots
 

@@ -10,9 +10,8 @@ QWEN3_NEXT_MODEL = "Qwen/Qwen3-Next-80B-A3B-Instruct"
 
 
 class TestQwen3NextMTPTopkFlashInferTreeVerify(GSM8KMixin, DefaultServerBase):
-    # Same tree-MTP configuration as TestQwen3NextMTPTopk (H100), with the GDN
-    # target-verify and commit on the FlashInfer ReplaySSM kernels (SM100 only).
     model = QWEN3_NEXT_MODEL
+    gsm8k_backend = "sgl_eval"
     gsm8k_accuracy_thres = 0.93
     other_args = [
         "--trust-remote-code",

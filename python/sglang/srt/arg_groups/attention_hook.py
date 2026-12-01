@@ -571,8 +571,8 @@ def _validate_flashinfer_gdn_tree_verify(server_args: Any, cfg: Any) -> None:
     missing = flashinfer_gdn_tree_verify_missing()
     if missing is not None:
         raise ValueError(
-            f"{flag} needs a FlashInfer with the ReplaySSM tree verify and path commit "
-            f"(flashinfer-ai/flashinfer#6155, #6257); missing: {missing}."
+            f"{flag} needs FlashInfer 0.7.5 or later (ReplaySSM tree verify and path "
+            f"commit); missing: {missing}."
         )
     if cfg.speculative_algorithm is None:
         raise ValueError(f"{flag} only applies to speculative target-verify.")
