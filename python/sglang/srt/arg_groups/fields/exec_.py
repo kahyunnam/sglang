@@ -436,6 +436,17 @@ class ExecKernel(msgspec.Struct):
             resolvable=True,
         ),
     ] = "sgl-kernel"
+    enable_dsa_batch_invariant: A[
+        bool,
+        "Run DSA sparse MLA attention through FlashInfer's batch-invariant "
+        "classes (mla.sparse.e4m3.d576 / d512): a query token's attention "
+        "output has the same bits from prefill, chunked prefill and decode, "
+        "alone or in any batch, given the same selected keys. Requires "
+        "SM100/SM103/SM107, an fp8_e4m3 KV cache, the trtllm DSA backends and "
+        "a FlashInfer build with the classes. Short prefills also take the "
+        "sparse kernel. Not supported with decode or prefill context "
+        "parallelism. The indexer scores and top-k are not covered.",
+    ] = False
     disable_flashinfer_autotune: A[
         bool,
         "Disable FlashInfer autotuning.",
