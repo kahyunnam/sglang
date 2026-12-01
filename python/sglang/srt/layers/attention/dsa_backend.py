@@ -697,6 +697,37 @@ def _validate_unified_pool_backend(
         )
 
 
+def _check_batch_invariant_support(
+    *,
+    prefill_impl: str,
+    decode_impl: str,
+    kv_dtype: torch.dtype,
+    attn_dcp_size: int,
+) -> None:
+    flag = "--enable-dsa-batch-invariant"
+    if prefill_impl != "trtllm" or decode_impl != "trtllm":
+        raise ValueError(
+            f"{flag} requires --dsa-prefill-backend trtllm and --dsa-decode-backend "
+            f"trtllm, got {prefill_impl!r} and {decode_impl!r}."
+        )
+    if kv_dtype != torch.float8_e4m3fn:
+        raise ValueError(f"{flag} requires --kv-cache-dtype fp8_e4m3.")
+    if attn_dcp_size > 1 or is_dsa_enable_prefill_cp():
+        raise ValueError(f"{flag} is not supported with context parallelism.")
+    if envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get() is not None:
+        raise ValueError(f"{flag} is not supported with skip-softmax.")
+    import inspect
+
+    import flashinfer.decode
+
+    stable = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla
+    if "batch_invariant" not in inspect.signature(stable).parameters:
+        raise ValueError(
+            f"{flag} needs a FlashInfer build whose "
+            "trtllm_batch_decode_with_kv_cache_mla takes batch_invariant."
+        )
+
+
 class DeepseekSparseAttnBackend(
     DSAMetadataManagementMixin,
     DeepseekSparseAttnBackendKPoolMixin,
@@ -821,6 +852,16 @@ class DeepseekSparseAttnBackend(
         ) and self._kv_shard_pool is None
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
+        self.batch_invariant: bool = get_exec().kernel.enable_dsa_batch_invariant
+        if self.batch_invariant:
+            _check_batch_invariant_support(
+                prefill_impl=self.dsa_prefill_impl,
+                decode_impl=self.dsa_decode_impl,
+                kv_dtype=self.token_to_kv_pool.dtype,
+                attn_dcp_size=self.attn_dcp_size,
+            )
+            # The dense one-shot prefill is another kernel with other bits.
+            self.supports_mha_one_shot = False
         if (
             not _is_hip
             and self.token_to_kv_pool.dtype == torch.float8_e4m3fn
@@ -4631,6 +4672,17 @@ class DeepseekSparseAttnBackend(
                 row_plan=row_plan,
             )
 
+        if self.batch_invariant:
+            return self._forward_batch_invariant(
+                q_all=q_all,
+                kv_cache=kv_cache,
+                page_table_1=page_table_1,
+                sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+                seq_lens=seq_lens,
+                bmm1_scale=bmm1_scale,
+                row_plan=row_plan,
+            )
+
         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
 
         kernel_heads = trtllm_padded_heads(num_heads)
@@ -4696,6 +4748,43 @@ class DeepseekSparseAttnBackend(
         )
         if kernel_heads != layer.tp_q_head_num:
             out = out[..., : layer.tp_q_head_num, :].contiguous()
+        return _restore_live_rows(out, row_plan)
+
+    def _forward_batch_invariant(
+        self,
+        *,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        page_table_1: torch.Tensor,
+        sparse_mla_top_k_lens: Optional[torch.Tensor],
+        seq_lens: torch.Tensor,
+        bmm1_scale: float,
+        row_plan: _RowPlan,
+    ) -> torch.Tensor:
+        import flashinfer.decode
+
+        if row_plan.meta_pad_rows:
+            seq_lens = seq_lens[: row_plan.live_rows]
+        top_k = page_table_1.shape[1]
+        if sparse_mla_top_k_lens is None:
+            # trtllm-gen reads the first min(seq_len, top_k) entries of a RoPE row.
+            sparse_mla_top_k_lens = seq_lens.clamp(max=top_k)
+        out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+            query=q_all.unsqueeze(1),
+            kv_cache=kv_cache,
+            workspace_buffer=self.workspace_buffer,
+            qk_nope_head_dim=self.qk_nope_head_dim,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            block_tables=page_table_1.unsqueeze(1),
+            seq_lens=seq_lens,
+            max_seq_len=self.forward_metadata.max_seq_len_k,
+            sparse_mla_top_k=top_k,
+            bmm1_scale=bmm1_scale,
+            backend="auto",
+            sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+            batch_invariant=True,
+        )
         return _restore_live_rows(out, row_plan)
 
     def _forward_prims_ts(
