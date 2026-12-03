@@ -12,7 +12,10 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
     flashinfer_gdn_tree_verify_missing,
 )
-from sglang.srt.speculative.spec_utils import flashinfer_accept_paths
+from sglang.srt.speculative.spec_utils import (
+    flashinfer_accept_paths,
+    flashinfer_track_steps,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -122,7 +125,7 @@ def _triton_verify_commit(d):
     return out, pool
 
 
-def _flashinfer_verify_commit(d, tree=True):
+def _flashinfer_verify_commit(d, tree=True, track_rows=None):
     from flashinfer.gdn_decode import (
         gated_delta_rule_mtp,
         gated_delta_rule_replayssm_commit,
@@ -158,6 +161,19 @@ def _flashinfer_verify_commit(d, tree=True):
         replayssm_g=g,
         replayssm_beta=beta,
     )
+    paths = flashinfer_accept_paths(d["accept_index"], d["B"], T)
+    track_kwargs = {}
+    if track_rows is not None:
+        pool = torch.cat([pool, torch.zeros_like(pool[: d["B"]])])
+        rawv, rawk, g, beta = (
+            torch.cat([w, torch.zeros_like(w[: d["B"]])]) for w in (rawv, rawk, g, beta)
+        )
+        track_kwargs = dict(
+            track_state_indices=torch.arange(
+                S, S + d["B"], device=DEVICE, dtype=torch.int32
+            ),
+            track_steps=flashinfer_track_steps(paths, track_rows),
+        )
     gated_delta_rule_replayssm_commit(
         pool.unsqueeze(0),
         rawv.unsqueeze(0),
@@ -166,7 +182,8 @@ def _flashinfer_verify_commit(d, tree=True):
         beta.unsqueeze(0),
         d["idx"],
         d["accept_lens"],
-        flashinfer_accept_paths(d["accept_index"], d["B"], T),
+        paths,
+        **track_kwargs,
     )
     return out, pool
 
@@ -193,6 +210,29 @@ class TestFlashInferAcceptPaths(CustomTestCase):
         accept_index = torch.arange(10, dtype=torch.int32).reshape(1, 10)
         paths = flashinfer_accept_paths(accept_index, bs=1, draft_token_num=8)
         self.assertEqual(paths.tolist(), [list(range(8))])
+
+
+class TestFlashInferTrackSteps(CustomTestCase):
+    def test_node_rows_become_path_positions(self):
+        # SGLang tracks tree-node rows; FlashInfer counts positions along the
+        # accepted path. Treating a row as a position tracks the wrong state.
+        accept_index = torch.tensor(
+            [[0, 2, 3, -1], [4 + 0, 4 + 3, 4 + 1, 4 + 2], [8 + 0, 8 + 1, -1, -1]],
+            dtype=torch.int32,
+        )
+        paths = flashinfer_accept_paths(accept_index, bs=3, draft_token_num=4)
+        rows = torch.tensor([3, 1, -1], dtype=torch.int32)
+        self.assertEqual(flashinfer_track_steps(paths, rows).tolist(), [2, 2, -1])
+
+    def test_row_off_the_path_is_not_tracked(self):
+        accept_index = torch.tensor([[0, 2, -1, -1]], dtype=torch.int32)
+        paths = flashinfer_accept_paths(accept_index, bs=1, draft_token_num=4)
+        self.assertEqual(
+            flashinfer_track_steps(
+                paths, torch.tensor([3], dtype=torch.int32)
+            ).tolist(),
+            [-1],
+        )
 
 
 @unittest.skipIf(
@@ -229,6 +269,31 @@ class TestFlashInferGDNTreeVerifyMatchesTriton(CustomTestCase):
         ]:
             with self.subTest(B=B, T=T, HV=HV, HK=HK, seed=seed):
                 self._check(B, T, HV, HK, seed)
+
+    def test_tracked_tree_commit_saves_state_after_tracked_node(self):
+        d = _make(12, 8, 8, 4, seed=11)
+        B, T = d["B"], d["T"]
+        gen = torch.Generator().manual_seed(5)
+        rows = torch.full((B,), -1, dtype=torch.int32)
+        positions = []
+        for i in range(B):
+            n = int(d["accept_lens"][i])
+            j = int(torch.randint(0, n, (1,), generator=gen))
+            positions.append(j)
+            if i % 4:
+                rows[i] = int(d["accept_index"][i, j]) - i * T
+        rows = rows.to(DEVICE)
+        _, tracked = _flashinfer_verify_commit(d, track_rows=rows)
+        slots = d["slots"]
+        for i in range(B):
+            if int(rows[i]) < 0:
+                self.assertTrue((tracked[slots + i] == 0).all())
+                continue
+            d_ref = dict(d, accept_lens=d["accept_lens"].clone())
+            d_ref["accept_lens"][:] = positions[i] + 1
+            _, expected = _flashinfer_verify_commit(d_ref)
+            slot = int(d["idx"][i])
+            self.assertLess(_rel(tracked[slots + i], expected[slot]), self.STATE_RTOL)
 
     def test_chain_parents_match_no_parents(self):
         d = _make(6, 8, 8, 4, seed=7)

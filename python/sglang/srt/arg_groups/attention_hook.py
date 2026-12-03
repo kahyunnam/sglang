@@ -42,7 +42,7 @@ from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import attn_tp_size_of, get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
@@ -574,8 +574,18 @@ def _validate_flashinfer_gdn_tree_verify(server_args: Any, cfg: Any) -> None:
             f"{flag} needs FlashInfer 0.7.5 or later (ReplaySSM tree verify and path "
             f"commit); missing: {missing}."
         )
-    if cfg.speculative_algorithm is None:
-        raise ValueError(f"{flag} only applies to speculative target-verify.")
+    if (cfg.speculative_algorithm or "").upper() not in ("EAGLE", "EAGLE3", "NEXTN"):
+        raise ValueError(
+            f"{flag} supports --speculative-algorithm EAGLE, EAGLE3 or NEXTN, "
+            f"got {cfg.speculative_algorithm!r}."
+        )
+    if cfg.enable_unified_memory:
+        raise ValueError(f"{flag} is not supported with --enable-unified-memory.")
+    if cfg.disaggregation_mode == "prefill":
+        raise ValueError(
+            f"{flag} is not supported on a PD prefill server: the windows are "
+            "spec-verify-only scratch and the prefill server never runs verify."
+        )
     draft = cfg.speculative_num_draft_tokens
     if draft is None or not (4 <= draft <= 8):
         raise ValueError(
@@ -586,17 +596,28 @@ def _validate_flashinfer_gdn_tree_verify(server_args: Any, cfg: Any) -> None:
         raise ValueError(
             f"{flag} needs a fixed draft length; --speculative-adaptive changes it at runtime."
         )
+    if (cfg.speculative_eagle_topk or 1) > 1:
+        for name, value in (
+            ("max_running_requests", cfg.max_running_requests),
+            ("cuda_graph_max_bs_decode", cfg.cuda_graph_max_bs_decode),
+        ):
+            if value is not None and value > 256:
+                raise ValueError(
+                    f"{flag} with --speculative-eagle-topk > 1 verifies at most 256 "
+                    f"requests per forward (tcgen05 tree verify), got {name}={value}."
+                )
     K, V = gdn.linear_key_head_dim, gdn.linear_value_head_dim
     if (K, V) != (128, 128):
         raise ValueError(f"{flag} requires K = V = 128, got K={K}, V={V}.")
+    attn_tp = attn_tp_size_of(cfg)
     hv, h = (
-        gdn.linear_num_value_heads // cfg.tp_size,
-        gdn.linear_num_key_heads // cfg.tp_size,
+        gdn.linear_num_value_heads // attn_tp,
+        gdn.linear_num_key_heads // attn_tp,
     )
     if hv % 2 or (hv // max(h, 1)) % 2:
         raise ValueError(
             f"{flag} requires an even value-head count and an even HV/H ratio per "
-            f"TP rank, got HV={hv}, H={h} at tp={cfg.tp_size}."
+            f"attention-TP rank, got HV={hv}, H={h} at attn_tp={attn_tp}."
         )
     if cfg.enable_linear_replayssm_spec or cfg.enable_linear_replayssm:
         raise ValueError(

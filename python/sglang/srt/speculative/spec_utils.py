@@ -1008,7 +1008,6 @@ def _verify_commit_step_indices(
 def flashinfer_accept_paths(
     accept_index: torch.Tensor, bs: int, draft_token_num: int
 ) -> torch.Tensor:
-    """[bs, T] request-local draft rows from ``accept_index`` ([bs, depth] global node ids, -1 padded)."""
     depth = min(accept_index.shape[1], draft_token_num)
     offsets = torch.arange(
         0,
@@ -1020,17 +1019,28 @@ def flashinfer_accept_paths(
     accept_paths = torch.full(
         (bs, draft_token_num), -1, dtype=torch.int32, device=accept_index.device
     )
-    accept_paths[:, :depth] = (accept_index[:bs, :depth] - offsets[:, None]).to(
-        torch.int32
-    )
+    rows = accept_index[:bs, :depth]
+    accept_paths[:, :depth] = torch.where(
+        rows >= 0, rows - offsets[:, None], torch.full_like(rows, -1)
+    ).to(torch.int32)
     return accept_paths
+
+
+def flashinfer_track_steps(
+    accept_paths: torch.Tensor, node_steps: torch.Tensor
+) -> torch.Tensor:
+    # FlashInfer counts track steps along the accepted path; SGLang's are tree-node rows.
+    on_path = accept_paths == node_steps.to(torch.int32)[:, None]
+    found = on_path.any(dim=1) & (node_steps >= 0)
+    position = on_path.to(torch.int32).argmax(dim=1).to(torch.int32)
+    return torch.where(found, position, torch.full_like(position, -1))
 
 
 def _commit_flashinfer_tree_verify(
     *,
     model_runner,
     mamba_pool,
-    batch: ScheduleBatch,
+    mamba_track_indices: Optional[torch.Tensor],
     accept_lens: torch.Tensor,
     accept_index: torch.Tensor,
     draft_token_num: int,
@@ -1039,8 +1049,6 @@ def _commit_flashinfer_tree_verify(
     state_slots: Optional[ForwardStateSlots],
     src_indices_raw: Optional[torch.Tensor],
 ) -> None:
-    """Fold the accepted root-to-node path of the FlashInfer verify windows into
-    ``temporal`` and roll the conv windows back."""
     from flashinfer.gdn_decode import gated_delta_rule_replayssm_commit
 
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
@@ -1053,11 +1061,12 @@ def _commit_flashinfer_tree_verify(
     bs = accept_lens.shape[0]
     if state_slots is None:
         state_slots = model_runner.attn_backend.forward_state_slots(
-            bs, batch.mamba_track_indices
+            bs, mamba_track_indices
         )
     working = state_slots.working[:bs]
-    track = None if batch.mamba_track_indices is None else state_slots.track[:bs]
+    track = None if mamba_track_indices is None else state_slots.track[:bs]
     spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
+    accept_paths = flashinfer_accept_paths(accept_index, bs, draft_token_num)
     gated_delta_rule_replayssm_commit(
         spec_state.temporal,
         spec_state.fi_replayssm_rawv,
@@ -1066,12 +1075,12 @@ def _commit_flashinfer_tree_verify(
         spec_state.fi_replayssm_beta,
         working.to(torch.int32),
         accept_lens.to(torch.int32),
-        flashinfer_accept_paths(accept_index, bs, draft_token_num),
+        accept_paths,
         track_state_indices=None if track is None else track.to(torch.int32),
         track_steps=(
             None
             if mamba_steps_to_track is None
-            else mamba_steps_to_track.to(torch.int32)
+            else flashinfer_track_steps(accept_paths, mamba_steps_to_track)
         ),
         null_block_id=-1,
     )
@@ -1203,7 +1212,7 @@ def commit_mamba_states_after_verify(
         _commit_flashinfer_tree_verify(
             model_runner=model_runner,
             mamba_pool=mamba_pool,
-            batch=batch,
+            mamba_track_indices=batch.mamba_track_indices,
             accept_lens=accept_lens,
             accept_index=accept_index,
             draft_token_num=draft_token_num,

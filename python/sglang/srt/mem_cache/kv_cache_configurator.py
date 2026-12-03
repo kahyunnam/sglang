@@ -3684,7 +3684,11 @@ class KVCacheConfigurator:
         )
 
     def _spec_intermediate_bytes(
-        self, n_slots: int, stage_per_req: int, pp_layer_scale: float
+        self,
+        n_slots: int,
+        stage_per_req: int,
+        pp_layer_scale: float,
+        slots_per_req: int = 1,
     ) -> int:
         """Target-verify scratch to reserve for ``n_slots`` request slots.
 
@@ -3709,6 +3713,7 @@ class KVCacheConfigurator:
             speculative_eagle_topk=get_spec().speculative_eagle_topk,
             enable_linear_lossless_verify=not flashinfer_tree,
             enable_flashinfer_gdn_tree_verify=flashinfer_tree,
+            slots_per_req=slots_per_req,
         )
         return int(per_req * pp_layer_scale) * n_slots
 
@@ -3956,7 +3961,7 @@ class KVCacheConfigurator:
                     get_schedule().max_mamba_cache_size // ratio,
                 )
                 intermediate_size = self._spec_intermediate_bytes(
-                    capped_reqs + 1, stage_per_req, pp_layer_scale
+                    capped_reqs + 1, stage_per_req, pp_layer_scale, ratio
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
         elif (
@@ -4030,7 +4035,7 @@ class KVCacheConfigurator:
                     max_reqs, get_schedule().max_mamba_cache_size // ratio
                 )
                 intermediate_size = self._spec_intermediate_bytes(
-                    capped_reqs + 1, per_req, pp_layer_scale
+                    capped_reqs + 1, per_req, pp_layer_scale, ratio
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:

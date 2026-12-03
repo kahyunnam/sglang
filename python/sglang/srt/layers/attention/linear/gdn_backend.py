@@ -739,7 +739,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
-        self._fi_tree_gate_params: dict = {}
         self._fi_tree_parents_cache = None
         self._fi_tree_indices_cache = None
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
@@ -2079,7 +2078,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def _flashinfer_tree_parents(
         self, retrieve_parent_token: torch.Tensor, B: int, T: int
     ) -> torch.Tensor:
-        """int32 [B, T] parents with the root at -1, copied once per forward (cleared by the metadata hooks, so a captured graph records the copy)."""
         cached = self._fi_tree_parents_cache
         if cached is not None and cached[0] is retrieve_parent_token:
             return cached[1]
@@ -2105,7 +2103,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         draft_token_num: int,
         retrieve_parent_token: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        """FlashInfer ReplaySSM verify against the frozen fp32 checkpoint; writes the per-slot ``fi_replayssm_*`` windows that the commit folds."""
         from flashinfer.gdn_decode import gated_delta_rule_mtp
 
         H, K = layer.num_k_heads, layer.head_k_dim
@@ -2113,11 +2110,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         T = draft_token_num
         seq_len = query.numel() // (H * K)
         B = seq_len // T
-        # tcgen05 is the only ReplaySSM path that honors verify_parents.
-        if B > 256 or not (4 <= T <= 8):
+        # tcgen05 is the only ReplaySSM path that honors verify_parents, and it caps B at 256.
+        if (retrieve_parent_token is not None and B > 256) or not (4 <= T <= 8):
             raise RuntimeError(
-                "--enable-flashinfer-gdn-tree-verify requires batch <= 256 and "
-                f"4 <= draft tokens <= 8 per verify, got B={B}, T={T}"
+                "--enable-flashinfer-gdn-tree-verify requires 4 <= draft tokens <= 8 "
+                f"and, for tree drafts, batch <= 256 per verify, got B={B}, T={T}"
             )
         temporal = layer_cache.temporal
         if temporal.dtype != torch.float32:
@@ -2143,14 +2140,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             else:
                 state_indices = state_indices.to(torch.int32)
                 self._fi_tree_indices_cache = (cache_indices, state_indices)
-        gate = self._fi_tree_gate_params.get(layer.layer_id)
-        if gate is None:
-            gate = (
-                layer.A_log.detach().float().contiguous(),
-                layer.dt_bias.detach().float().contiguous(),
-            )
-            self._fi_tree_gate_params[layer.layer_id] = gate
-        A_log, dt_bias = gate
+        A_log = layer.A_log.detach().float().contiguous()
+        dt_bias = layer.dt_bias.detach().float().contiguous()
         out, _ = gated_delta_rule_mtp(
             q,
             k,

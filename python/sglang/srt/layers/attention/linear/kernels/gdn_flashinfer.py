@@ -234,8 +234,6 @@ def is_flashinfer_gdn_prefill_available() -> bool:
 
 
 def flashinfer_gdn_tree_verify_missing() -> Optional[str]:
-    """None when the installed FlashInfer has the ReplaySSM tree verify + path
-    commit, else a short reason."""
     import inspect
 
     try:

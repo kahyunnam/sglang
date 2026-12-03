@@ -192,6 +192,7 @@ def spec_intermediate_bytes_per_req(
     speculative_eagle_topk: Optional[int] = None,
     enable_linear_lossless_verify: bool = False,
     enable_flashinfer_gdn_tree_verify: bool = False,
+    slots_per_req: int = 1,
 ) -> int:
     """Bytes of per-request target-verify scratch that MambaPool really allocates.
 
@@ -205,7 +206,8 @@ def spec_intermediate_bytes_per_req(
       * conv: the deduplicated sliding window keeps (D + Kconv - 2) shared
         columns instead of D separate (Kconv - 1)-wide windows.
 
-    Mirrors MambaPool.__init__ exactly; keep the two in sync. Not used under
+    Mirrors MambaPool.__init__; keep the two in sync. The FlashInfer windows
+    are per mamba slot, so they scale with ``slots_per_req``. Not used under
     --enable-linear-replayssm-spec (that path has its own ring accounting).
     """
     d = int(speculative_num_draft_tokens)
@@ -226,7 +228,7 @@ def spec_intermediate_bytes_per_req(
     hv, v_dim, k_dim = shape.temporal
     if enable_flashinfer_gdn_tree_verify:
         # bf16 raw v and k windows plus fp32 g and beta per draft step.
-        ssm_bytes = (
+        ssm_bytes = slots_per_req * (
             hv * v_dim * d * 2
             + shape.num_k_heads_per_tp * k_dim * d * 2
             + 2 * hv * d * 4
@@ -799,8 +801,7 @@ class MambaPool:
         # fold-every-commit for KDA. The shared g allocation gates on
         # `_replayssm_on`.
         self.enable_linear_replayssm_spec = enable_linear_replayssm_spec
-        # FlashInfer ReplaySSM verify owns rollback through its windows, so the
-        # per-draft SSM snapshots are skipped like under replayssm-spec.
+        # The FlashInfer windows own rollback, so per-draft SSM snapshots are skipped.
         self.fi_tree_verify = bool(
             enable_flashinfer_gdn_tree_verify
             and not cache_params.is_kda
@@ -1520,6 +1521,10 @@ class MambaPool:
             "replayssm_rawv",
             "replayssm_rawk",
             "replayssm_beta",
+            "fi_replayssm_rawv",
+            "fi_replayssm_rawk",
+            "fi_replayssm_g",
+            "fi_replayssm_beta",
         }
     )
 
