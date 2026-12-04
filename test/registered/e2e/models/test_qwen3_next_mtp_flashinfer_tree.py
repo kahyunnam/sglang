@@ -33,6 +33,8 @@ class TestQwen3NextMTPTopkFlashInferTreeVerify(GSM8KMixin, DefaultServerBase):
         "extra_buffer",
         "--mamba-track-interval",
         "128",
+        "--max-running-requests",
+        "128",
         "--enable-flashinfer-gdn-tree-verify",
     ]
 

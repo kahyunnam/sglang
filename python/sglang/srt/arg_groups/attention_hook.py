@@ -597,6 +597,11 @@ def _validate_flashinfer_gdn_tree_verify(server_args: Any, cfg: Any) -> None:
             f"{flag} needs a fixed draft length; --speculative-adaptive changes it at runtime."
         )
     if (cfg.speculative_eagle_topk or 1) > 1:
+        if cfg.max_running_requests is None:
+            raise ValueError(
+                f"{flag} with --speculative-eagle-topk > 1 needs an explicit "
+                "--max-running-requests <= 256 (tcgen05 tree verify limit)."
+            )
         for name, value in (
             ("max_running_requests", cfg.max_running_requests),
             ("cuda_graph_max_bs_decode", cfg.cuda_graph_max_bs_decode),

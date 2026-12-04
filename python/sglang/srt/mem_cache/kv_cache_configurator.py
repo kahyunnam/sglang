@@ -3688,7 +3688,7 @@ class KVCacheConfigurator:
         n_slots: int,
         stage_per_req: int,
         pp_layer_scale: float,
-        slots_per_req: int = 1,
+        mamba_slots: Optional[int] = None,
     ) -> int:
         """Target-verify scratch to reserve for ``n_slots`` request slots.
 
@@ -3705,17 +3705,28 @@ class KVCacheConfigurator:
         )
         if not (flashinfer_tree or self._linear_lossless_verify_enabled()):
             return stage_per_req * n_slots * get_spec().speculative_num_draft_tokens
-        per_req = spec_intermediate_bytes_per_req(
-            self.mambaish_config.mamba2_cache_params,
-            # Same draft count the pool is built with (adaptive-aware maximum).
-            max_speculative_num_draft_tokens()
-            or get_spec().speculative_num_draft_tokens,
-            speculative_eagle_topk=get_spec().speculative_eagle_topk,
-            enable_linear_lossless_verify=not flashinfer_tree,
-            enable_flashinfer_gdn_tree_verify=flashinfer_tree,
-            slots_per_req=slots_per_req,
+
+        def per_slot(windows: int) -> int:
+            return spec_intermediate_bytes_per_req(
+                self.mambaish_config.mamba2_cache_params,
+                # Same draft count the pool is built with (adaptive-aware maximum).
+                max_speculative_num_draft_tokens()
+                or get_spec().speculative_num_draft_tokens,
+                speculative_eagle_topk=get_spec().speculative_eagle_topk,
+                enable_linear_lossless_verify=not flashinfer_tree,
+                enable_flashinfer_gdn_tree_verify=flashinfer_tree,
+                slots_per_req=windows,
+            )
+
+        if not flashinfer_tree:
+            return int(per_slot(1) * pp_layer_scale) * n_slots
+        # The FlashInfer windows exist for every mamba slot, not per running request.
+        window = per_slot(1) - per_slot(0)
+        slots = n_slots if mamba_slots is None else mamba_slots
+        return (
+            int(per_slot(0) * pp_layer_scale) * n_slots
+            + int(window * pp_layer_scale) * slots
         )
-        return int(per_req * pp_layer_scale) * n_slots
 
     def _unified_config_from_budget(self, budget_bytes, *, cap_tokens=None):
         from sglang.srt.mem_cache.kv.plan import plan_kv_storage
@@ -3961,7 +3972,10 @@ class KVCacheConfigurator:
                     get_schedule().max_mamba_cache_size // ratio,
                 )
                 intermediate_size = self._spec_intermediate_bytes(
-                    capped_reqs + 1, stage_per_req, pp_layer_scale, ratio
+                    capped_reqs + 1,
+                    stage_per_req,
+                    pp_layer_scale,
+                    get_schedule().max_mamba_cache_size + 1,
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
         elif (
@@ -4035,7 +4049,10 @@ class KVCacheConfigurator:
                     max_reqs, get_schedule().max_mamba_cache_size // ratio
                 )
                 intermediate_size = self._spec_intermediate_bytes(
-                    capped_reqs + 1, per_req, pp_layer_scale, ratio
+                    capped_reqs + 1,
+                    per_req,
+                    pp_layer_scale,
+                    get_schedule().max_mamba_cache_size + 1,
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:
