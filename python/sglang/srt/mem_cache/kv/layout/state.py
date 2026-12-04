@@ -233,6 +233,7 @@ class StateView:
     enable_linear_replayssm_spec = False
     replayssm_spec_fold = False
     replayssm_request_ring = False
+    fi_tree_verify = False
     replayssm_spec_write_pos = None
     replayssm_cache_base = None
     replayssm_is_flush = None

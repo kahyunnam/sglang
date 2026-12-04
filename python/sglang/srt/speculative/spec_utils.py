@@ -1005,6 +1005,113 @@ def _verify_commit_step_indices(
     return last_correct_step_indices, mamba_steps_to_track
 
 
+def flashinfer_accept_paths(
+    accept_index: torch.Tensor, bs: int, draft_token_num: int
+) -> torch.Tensor:
+    depth = min(accept_index.shape[1], draft_token_num)
+    offsets = torch.arange(
+        0,
+        bs * draft_token_num,
+        draft_token_num,
+        dtype=accept_index.dtype,
+        device=accept_index.device,
+    )
+    accept_paths = torch.full(
+        (bs, draft_token_num), -1, dtype=torch.int32, device=accept_index.device
+    )
+    rows = accept_index[:bs, :depth]
+    accept_paths[:, :depth] = torch.where(
+        rows >= 0, rows - offsets[:, None], torch.full_like(rows, -1)
+    ).to(torch.int32)
+    return accept_paths
+
+
+def flashinfer_track_steps(
+    accept_paths: torch.Tensor, node_steps: torch.Tensor
+) -> torch.Tensor:
+    # FlashInfer counts track steps along the accepted path; SGLang's are tree-node rows.
+    on_path = accept_paths == node_steps.to(torch.int32)[:, None]
+    found = on_path.any(dim=1) & (node_steps >= 0)
+    position = on_path.to(torch.int32).argmax(dim=1).to(torch.int32)
+    return torch.where(found, position, torch.full_like(position, -1))
+
+
+def _commit_flashinfer_tree_verify(
+    *,
+    model_runner,
+    mamba_pool,
+    mamba_track_indices: Optional[torch.Tensor],
+    accept_lens: torch.Tensor,
+    accept_index: torch.Tensor,
+    draft_token_num: int,
+    last_correct_step_indices: torch.Tensor,
+    mamba_steps_to_track: Optional[torch.Tensor],
+    state_slots: Optional[ForwardStateSlots],
+    src_indices_raw: Optional[torch.Tensor],
+) -> None:
+    from flashinfer.gdn_decode import gated_delta_rule_replayssm_commit
+
+    from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+        fused_conv_window_scatter_with_mask,
+    )
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        commit_ple_states_after_verify,
+    )
+
+    bs = accept_lens.shape[0]
+    if state_slots is None:
+        state_slots = model_runner.attn_backend.forward_state_slots(
+            bs, mamba_track_indices
+        )
+    working = state_slots.working[:bs]
+    track = None if mamba_track_indices is None else state_slots.track[:bs]
+    spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
+    accept_paths = flashinfer_accept_paths(accept_index, bs, draft_token_num)
+    gated_delta_rule_replayssm_commit(
+        spec_state.temporal,
+        spec_state.fi_replayssm_rawv,
+        spec_state.fi_replayssm_rawk,
+        spec_state.fi_replayssm_g,
+        spec_state.fi_replayssm_beta,
+        working.to(torch.int32),
+        accept_lens.to(torch.int32),
+        accept_paths,
+        track_state_indices=None if track is None else track.to(torch.int32),
+        track_steps=(
+            None
+            if mamba_steps_to_track is None
+            else flashinfer_track_steps(accept_paths, mamba_steps_to_track)
+        ),
+        null_block_id=-1,
+    )
+    for conv_states, interm_conv in zip(
+        spec_state.conv, spec_state.intermediate_conv_window
+    ):
+        fused_conv_window_scatter_with_mask(
+            conv_states,
+            interm_conv,
+            working,
+            last_correct_step_indices,
+            src_indices_raw,
+        )
+        if track is not None:
+            fused_conv_window_scatter_with_mask(
+                conv_states,
+                interm_conv,
+                track,
+                mamba_steps_to_track,
+                src_indices_raw,
+            )
+    commit_ple_states_after_verify(
+        model_runner.token_to_kv_pool.layer_router,
+        working,
+        last_correct_step_indices,
+        track,
+        mamba_steps_to_track,
+        src_indices_raw,
+    )
+
+
 def commit_mamba_states_after_verify(
     target_worker: TpModelWorker,
     batch: ScheduleBatch,
@@ -1100,6 +1207,21 @@ def commit_mamba_states_after_verify(
         replay_state_indices = state_slots.working[:bs]
         if batch.mamba_track_indices is not None:
             replay_track_indices = state_slots.track[:bs]
+
+    if mamba_pool is not None and mamba_pool.fi_tree_verify:
+        _commit_flashinfer_tree_verify(
+            model_runner=model_runner,
+            mamba_pool=mamba_pool,
+            mamba_track_indices=batch.mamba_track_indices,
+            accept_lens=accept_lens,
+            accept_index=accept_index,
+            draft_token_num=draft_token_num,
+            last_correct_step_indices=last_correct_step_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            state_slots=state_slots,
+            src_indices_raw=src_indices_raw,
+        )
+        return
 
     # Fold-every-commit: replay the accepted prefix from the ring into
     # `temporal`; the same fold stores the interval-crossing state to the

@@ -192,6 +192,8 @@ def spec_intermediate_bytes_per_req(
     *,
     speculative_eagle_topk: Optional[int] = None,
     enable_linear_lossless_verify: bool = False,
+    enable_flashinfer_gdn_tree_verify: bool = False,
+    slots_per_req: int = 1,
 ) -> int:
     """Bytes of per-request target-verify scratch that MambaPool really allocates.
 
@@ -205,7 +207,8 @@ def spec_intermediate_bytes_per_req(
       * conv: the deduplicated sliding window keeps (D + Kconv - 2) shared
         columns instead of D separate (Kconv - 1)-wide windows.
 
-    Mirrors MambaPool.__init__ exactly; keep the two in sync. Not used under
+    Mirrors MambaPool.__init__; keep the two in sync. The FlashInfer windows
+    are per mamba slot, so they scale with ``slots_per_req``. Not used under
     --enable-linear-replayssm-spec (that path has its own ring accounting).
     """
     d = int(speculative_num_draft_tokens)
@@ -224,7 +227,14 @@ def spec_intermediate_bytes_per_req(
         conv_numel = sum(dim * width * d for dim, width in shape.conv)
 
     hv, v_dim, k_dim = shape.temporal
-    if enable_linear_lossless_verify:
+    if enable_flashinfer_gdn_tree_verify:
+        # bf16 raw v and k windows plus fp32 g and beta per draft step.
+        ssm_bytes = slots_per_req * (
+            hv * v_dim * d * 2
+            + shape.num_k_heads_per_tp * k_dim * d * 2
+            + 2 * hv * d * 4
+        )
+    elif enable_linear_lossless_verify:
         # fp32 (u, k, g) tuples regardless of the state dtype.
         ssm_bytes = hv * (v_dim + k_dim + 1) * d * torch.float32.itemsize
     else:
@@ -645,6 +655,12 @@ class MambaPool:
         replayssm_rawv: Optional[torch.Tensor] = None
         replayssm_rawk: Optional[torch.Tensor] = None
         replayssm_beta: Optional[torch.Tensor] = None
+        # FlashInfer ReplaySSM verify windows (--enable-flashinfer-gdn-tree-verify),
+        # slot-indexed like `temporal`: written by verify, folded by commit.
+        fi_replayssm_rawv: Optional[torch.Tensor] = None
+        fi_replayssm_rawk: Optional[torch.Tensor] = None
+        fi_replayssm_g: Optional[torch.Tensor] = None
+        fi_replayssm_beta: Optional[torch.Tensor] = None
 
         def at_layer_idx(self, layer: int):
             kwargs = {}
@@ -771,6 +787,7 @@ class MambaPool:
         enable_linear_lossless_verify: bool = False,
         replayssm_request_ring: bool = False,
         allocate_intermediate_ssm: bool = True,
+        enable_flashinfer_gdn_tree_verify: bool = False,
     ):
         conv_state_shape = cache_params.shape.conv
         temporal_state_shape = cache_params.shape.temporal
@@ -793,6 +810,12 @@ class MambaPool:
         # fold-every-commit for KDA. The shared g allocation gates on
         # `_replayssm_on`.
         self.enable_linear_replayssm_spec = enable_linear_replayssm_spec
+        # The FlashInfer windows own rollback, so per-draft SSM snapshots are skipped.
+        self.fi_tree_verify = bool(
+            enable_flashinfer_gdn_tree_verify
+            and not cache_params.is_kda
+            and speculative_num_draft_tokens is not None
+        )
         self.replayssm_spec_fold = bool(
             enable_linear_replayssm_spec and cache_params.is_kda
         )
@@ -1040,7 +1063,11 @@ class MambaPool:
                 intermediate_ssm_u_cache = None
                 intermediate_ssm_k_cache = None
                 intermediate_ssm_g_cache = None
-                if enable_linear_replayssm_spec or not allocate_intermediate_ssm:
+                if (
+                    enable_linear_replayssm_spec
+                    or self.fi_tree_verify
+                    or not allocate_intermediate_ssm
+                ):
                     intermediate_ssm_state_cache = None
                 elif lossless_verify:
                     intermediate_ssm_state_cache = None
@@ -1147,6 +1174,33 @@ class MambaPool:
                         for conv_shape in dense_conv_shapes
                     ]
                     self._intermediate_conv_window_phys = intermediate_conv_window_cache
+                fi_rawv = fi_rawk = fi_g = fi_beta = None
+                if self.fi_tree_verify:
+                    hv, v_dim, k_dim = temporal_state_shape
+                    h_k = cache_params.shape.num_k_heads_per_tp
+                    T = speculative_num_draft_tokens
+                    fi_rawv = torch.zeros(
+                        (num_mamba_layers, size + 1, hv, T, v_dim),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                    fi_rawk = torch.zeros(
+                        (num_mamba_layers, size + 1, h_k, T, k_dim),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                    fi_g = torch.zeros(
+                        (num_mamba_layers, size + 1, hv, T),
+                        dtype=torch.float32,
+                        device=device,
+                    )
+                    fi_beta = torch.zeros_like(fi_g)
+                    logger.info(
+                        "FlashInfer ReplaySSM tree verify enabled: windows "
+                        f"{tuple(fi_rawv.shape)} bf16 + {tuple(fi_rawk.shape)} bf16 + "
+                        f"2x{tuple(fi_g.shape)} fp32 ("
+                        f"{(get_tensor_size_bytes(fi_rawv) + get_tensor_size_bytes(fi_rawk) + 2 * get_tensor_size_bytes(fi_g)) / GB:.2f}GB)"
+                    )
                 self.mamba_cache = self.SpeculativeState(
                     conv=conv_state,
                     temporal=temporal_state,
@@ -1161,6 +1215,10 @@ class MambaPool:
                     replayssm_rawv=replayssm_rawv,
                     replayssm_rawk=replayssm_rawk,
                     replayssm_beta=replayssm_beta,
+                    fi_replayssm_rawv=fi_rawv,
+                    fi_replayssm_rawk=fi_rawk,
+                    fi_replayssm_g=fi_g,
+                    fi_replayssm_beta=fi_beta,
                 )
                 intermediate_ssm_gb = (
                     get_tensor_size_bytes(intermediate_ssm_state_cache) / GB
@@ -1472,6 +1530,10 @@ class MambaPool:
             "replayssm_rawv",
             "replayssm_rawk",
             "replayssm_beta",
+            "fi_replayssm_rawv",
+            "fi_replayssm_rawk",
+            "fi_replayssm_g",
+            "fi_replayssm_beta",
         }
     )
 
@@ -1602,6 +1664,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         enable_linear_replayssm_spec: bool = False,
         allocate_intermediate_ssm: bool = True,
         enable_linear_lossless_verify: bool = False,
+        enable_flashinfer_gdn_tree_verify: bool = False,
         short_conv_layer_ids: Optional[List[int]] = None,
         short_conv_state_shape: Optional[Tuple[int, int]] = None,
         ngram_context_len: int = 0,
@@ -1643,6 +1706,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_linear_replayssm_spec=enable_linear_replayssm_spec,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
             enable_linear_lossless_verify=enable_linear_lossless_verify,
+            enable_flashinfer_gdn_tree_verify=enable_flashinfer_gdn_tree_verify,
             short_conv_layer_ids=short_conv_layer_ids,
             short_conv_state_shape=short_conv_state_shape,
             ngram_context_len=ngram_context_len,
@@ -1666,6 +1730,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         enable_linear_replayssm_spec: bool = False,
         allocate_intermediate_ssm: bool = True,
         enable_linear_lossless_verify: bool = False,
+        enable_flashinfer_gdn_tree_verify: bool = False,
         short_conv_layer_ids: Optional[List[int]] = None,
         short_conv_state_shape: Optional[Tuple[int, int]] = None,
         ngram_context_len: int = 0,
@@ -1689,6 +1754,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_linear_lossless_verify=enable_linear_lossless_verify,
             replayssm_request_ring=replayssm_request_ring,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
+            enable_flashinfer_gdn_tree_verify=enable_flashinfer_gdn_tree_verify,
         )
         self.mamba_allocator = MambaSlotAllocator(
             size=mamba_size,

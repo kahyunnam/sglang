@@ -688,6 +688,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        self._fi_tree_parents_cache = None
+        self._fi_tree_indices_cache = None
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -919,12 +921,22 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.kernel_prefill_metadata = None
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self._init_target_verify_qkv_routing(forward_batch)
+        self._fi_tree_parents_cache = None
+        self._fi_tree_indices_cache = None
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        super().init_forward_metadata_in_graph(forward_batch)
+        # Runs once per warmup and per captured forward, unlike the out-graph hook.
+        self._fi_tree_parents_cache = None
+        self._fi_tree_indices_cache = None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
+        self._fi_tree_parents_cache = None
+        self._fi_tree_indices_cache = None
         self.mis_metadata = None
         self.kernel_prefill_metadata = None
         extend_kernel = self.kernel_dispatcher.extend_kernel
@@ -1543,6 +1555,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 and mamba_pool.replayssm_cache_base is not None
                 and not mamba_pool.replayssm_is_kda
             )
+            use_flashinfer_tree = mamba_pool.fi_tree_verify
 
         # A strided state pool (unified memory) is read and written in place when
         # the prefill kernels address slots by its stride, else through packed
@@ -1634,7 +1647,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # ReplaySSM verify protocols: fold-every-commit (ring-write during
             # verify, fold on commit), circular ring, or the snapshotting
             # fallback when neither ring is allocated.
-            if use_replayssm_fold:
+            if use_flashinfer_tree:
+                core_attn_out = self._flashinfer_replayssm_target_verify(
+                    layer=layer,
+                    query=query,
+                    key=key,
+                    value=value,
+                    a=a,
+                    b=b,
+                    layer_cache=mamba_cache_params,
+                    cache_indices=cache_indices,
+                    draft_token_num=forward_batch.spec_info.draft_token_num,
+                    retrieve_parent_token=retrieve_parent_token,
+                )
+            elif use_replayssm_fold:
                 core_attn_out = self._replayssm_fold_target_verify(
                     layer=layer,
                     query=query,
@@ -2004,6 +2030,94 @@ class GDNAttnBackend(MambaAttnBackendBase):
             replayssm_g=layer_cache.replayssm_g,
             replayssm_beta=layer_cache.replayssm_beta,
         )
+
+    def _flashinfer_tree_parents(
+        self, retrieve_parent_token: torch.Tensor, B: int, T: int
+    ) -> torch.Tensor:
+        cached = self._fi_tree_parents_cache
+        if cached is not None and cached[0] is retrieve_parent_token:
+            return cached[1]
+        parents = torch.empty(
+            (B, T), dtype=torch.int32, device=retrieve_parent_token.device
+        )
+        parents.copy_(retrieve_parent_token[:B, :T])
+        parents[:, 0] = -1
+        self._fi_tree_parents_cache = (retrieve_parent_token, parents)
+        return parents
+
+    def _flashinfer_replayssm_target_verify(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        layer_cache: "MambaPool.SpeculativeState",
+        cache_indices: torch.Tensor,
+        draft_token_num: int,
+        retrieve_parent_token: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        from flashinfer.gdn_decode import gated_delta_rule_mtp
+
+        H, K = layer.num_k_heads, layer.head_k_dim
+        HV, V = layer.num_v_heads, layer.head_v_dim
+        T = draft_token_num
+        seq_len = query.numel() // (H * K)
+        B = seq_len // T
+        # tcgen05 is the only ReplaySSM path that honors verify_parents, and it caps B at 256.
+        if (retrieve_parent_token is not None and B > 256) or not (4 <= T <= 8):
+            raise RuntimeError(
+                "--enable-flashinfer-gdn-tree-verify requires 4 <= draft tokens <= 8 "
+                f"and, for tree drafts, batch <= 256 per verify, got B={B}, T={T}"
+            )
+        temporal = layer_cache.temporal
+        if temporal.dtype != torch.float32:
+            raise RuntimeError(
+                "--enable-flashinfer-gdn-tree-verify needs an fp32 SSM state pool, "
+                f"got {temporal.dtype}"
+            )
+        # Views, not copies: the kernel takes dynamic layouts, so strided
+        # q/k/v from the fused projection are read in place.
+        q = query.reshape(B, T, H, K)
+        k = key.reshape(B, T, H, K)
+        v = value.reshape(B, T, HV, V)
+        a = a.reshape(B, T, HV)
+        b = b.reshape(B, T, HV)
+        parents = None
+        if retrieve_parent_token is not None:
+            parents = self._flashinfer_tree_parents(retrieve_parent_token, B, T)
+        state_indices = cache_indices[:B]
+        if state_indices.dtype != torch.int32:
+            cached = self._fi_tree_indices_cache
+            if cached is not None and cached[0] is cache_indices:
+                state_indices = cached[1]
+            else:
+                state_indices = state_indices.to(torch.int32)
+                self._fi_tree_indices_cache = (cache_indices, state_indices)
+        A_log = layer.A_log.detach().float().contiguous()
+        dt_bias = layer.dt_bias.detach().float().contiguous()
+        out, _ = gated_delta_rule_mtp(
+            q,
+            k,
+            v,
+            initial_state=temporal,
+            initial_state_indices=state_indices,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            disable_state_update=True,
+            use_qk_l2norm=True,
+            cache_replayssm=True,
+            verify_parents=parents,
+            replayssm_rawv=layer_cache.fi_replayssm_rawv,
+            replayssm_rawk=layer_cache.fi_replayssm_rawk,
+            replayssm_g=layer_cache.fi_replayssm_g,
+            replayssm_beta=layer_cache.fi_replayssm_beta,
+        )
+        return out.reshape(value.shape)
 
     def _replayssm_target_verify(
         self,

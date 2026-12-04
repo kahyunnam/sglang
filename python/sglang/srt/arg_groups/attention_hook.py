@@ -42,7 +42,7 @@ from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import attn_tp_size_of, get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
@@ -571,6 +571,100 @@ def handle_linear_attn_backend(server_args: Any):
                 "verify window; validate long-sequence accuracy and throughput.",
                 cfg.mamba_ssm_dtype,
             )
+
+    if cfg.enable_flashinfer_gdn_tree_verify:
+        _validate_flashinfer_gdn_tree_verify(server_args, cfg)
+
+
+def _validate_flashinfer_gdn_tree_verify(server_args: Any, cfg: Any) -> None:
+    import torch
+
+    from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+    from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+        flashinfer_gdn_tree_verify_missing,
+    )
+
+    flag = "--enable-flashinfer-gdn-tree-verify"
+    if not (get_platform().is_cuda and torch.cuda.get_device_capability()[0] == 10):
+        raise ValueError(
+            f"{flag} needs the SM100/SM103 ReplaySSM kernels (B200/GB200/GB300)."
+        )
+    gdn = hybrid_gdn_config(model_config_of(server_args))
+    if gdn is None:
+        raise ValueError(f"{flag} is for hybrid GDN models (Qwen3-Next, Qwen3.5, ...).")
+    missing = flashinfer_gdn_tree_verify_missing()
+    if missing is not None:
+        raise ValueError(
+            f"{flag} needs FlashInfer 0.7.5 or later (ReplaySSM tree verify and path "
+            f"commit); missing: {missing}."
+        )
+    if (cfg.speculative_algorithm or "").upper() not in ("EAGLE", "EAGLE3", "NEXTN"):
+        raise ValueError(
+            f"{flag} supports --speculative-algorithm EAGLE, EAGLE3 or NEXTN, "
+            f"got {cfg.speculative_algorithm!r}."
+        )
+    if cfg.enable_unified_memory:
+        raise ValueError(f"{flag} is not supported with --enable-unified-memory.")
+    if cfg.disaggregation_mode == "prefill":
+        raise ValueError(
+            f"{flag} is not supported on a PD prefill server: the windows are "
+            "spec-verify-only scratch and the prefill server never runs verify."
+        )
+    draft = cfg.speculative_num_draft_tokens
+    if draft is None or not (4 <= draft <= 8):
+        raise ValueError(
+            f"{flag} requires 4 <= --speculative-num-draft-tokens <= 8 (tcgen05 "
+            f"verify window), got {draft!r}."
+        )
+    if cfg.speculative_adaptive:
+        raise ValueError(
+            f"{flag} needs a fixed draft length; --speculative-adaptive changes it at runtime."
+        )
+    if (cfg.speculative_eagle_topk or 1) > 1:
+        if cfg.max_running_requests is None:
+            raise ValueError(
+                f"{flag} with --speculative-eagle-topk > 1 needs an explicit "
+                "--max-running-requests <= 256 (tcgen05 tree verify limit)."
+            )
+        for name, value in (
+            ("max_running_requests", cfg.max_running_requests),
+            ("cuda_graph_max_bs_decode", cfg.cuda_graph_max_bs_decode),
+        ):
+            if value is not None and value > 256:
+                raise ValueError(
+                    f"{flag} with --speculative-eagle-topk > 1 verifies at most 256 "
+                    f"requests per forward (tcgen05 tree verify), got {name}={value}."
+                )
+    K, V = gdn.linear_key_head_dim, gdn.linear_value_head_dim
+    if (K, V) != (128, 128):
+        raise ValueError(f"{flag} requires K = V = 128, got K={K}, V={V}.")
+    attn_tp = attn_tp_size_of(cfg)
+    hv, h = (
+        gdn.linear_num_value_heads // attn_tp,
+        gdn.linear_num_key_heads // attn_tp,
+    )
+    if hv % 2 or (hv // max(h, 1)) % 2:
+        raise ValueError(
+            f"{flag} requires an even value-head count and an even HV/H ratio per "
+            f"attention-TP rank, got HV={hv}, H={h} at attn_tp={attn_tp}."
+        )
+    if cfg.enable_linear_replayssm_spec or cfg.enable_linear_replayssm:
+        raise ValueError(
+            f"{flag} and --enable-linear-replayssm(-spec) are mutually exclusive: "
+            "they are different verify/commit protocols over the same checkpoint."
+        )
+    if cfg.mamba_ssm_dtype is None:
+        logger.info(
+            "%s: setting --mamba-ssm-dtype float32 (frozen-checkpoint verify).", flag
+        )
+        declare_resolution(
+            server_args, "_handle_linear_attn_backend", mamba_ssm_dtype="float32"
+        )
+    elif cfg.mamba_ssm_dtype != "float32":
+        raise ValueError(
+            f"{flag} requires --mamba-ssm-dtype float32, got {cfg.mamba_ssm_dtype!r}; "
+            "the ReplaySSM verify reads and the commit folds an fp32 checkpoint."
+        )
 
 
 def handle_multi_item_scoring(server_args: Any):

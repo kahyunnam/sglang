@@ -269,5 +269,19 @@ class TestMambaEnvelopeTransferAddressing(CustomTestCase):
             self.assertEqual(n_payload, entry)
 
 
+class TestFlashInferTreeVerifyStateIsNotTransferred(CustomTestCase):
+    def test_windows_are_decode_local_scratch(self):
+        """The FlashInfer verify windows exist only on a decode server; listing
+        them as transfer state makes the decode and prefill entry layouts
+        disagree and breaks PD registration."""
+        from sglang.srt.mem_cache.kv.layout.state import StateView
+        from sglang.srt.mem_cache.memory_pool import MambaPool
+
+        for name in ("rawv", "rawk", "g", "beta"):
+            self.assertIn(f"fi_replayssm_{name}", MambaPool._NON_TRANSFER_STATE_FIELDS)
+        # The unified-memory view is read on every verify, flag or not.
+        self.assertFalse(StateView.fi_tree_verify)
+
+
 if __name__ == "__main__":
     unittest.main()
