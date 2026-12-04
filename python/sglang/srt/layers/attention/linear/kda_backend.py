@@ -484,16 +484,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
     _hip_chain_verify_fn = None
 
     def _create_kernel_dispatcher(self, backends):
-        batch_invariant_kernel = None
-        if get_exec().mamba.enable_linear_attn_batch_invariant:
-            batch_invariant_kernel = create_kda_batch_invariant_kernel(
-                model_config=self._model_runner.model_config,
-                state_chunk_size=self.mamba_chunk_size,
-                # [pool layers, slots, HV, V, K]
-                temporal=self.state_pool.mamba_cache.temporal,
-                pool_layers=sorted(set(self.state_layer_indices.values())),
-                enable_unified_memory=self.enable_unified_memory,
-            )
+        batch_invariant_kernel = create_kda_batch_invariant_kernel(
+            model_config=self._model_runner.model_config,
+            state_chunk_size=self.mamba_chunk_size,
+            # [pool layers, slots, HV, V, K]
+            temporal=self.state_pool.mamba_cache.temporal,
+            pool_layers=sorted(set(self.state_layer_indices.values())),
+            enable_unified_memory=self.enable_unified_memory,
+        )
         return KDAKernelDispatcher(
             backends.decode,
             backends.prefill,

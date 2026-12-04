@@ -37,7 +37,6 @@ from sglang.srt.arg_groups.platform_hook import (
     handle_mlu_attention_backend_compatibility,
     handle_sail_attention_backend_compatibility,
 )
-from sglang.srt.configs.hybrid_arch import hybrid_kda_config
 from sglang.srt.configs.model_config import uses_kda_attention
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
@@ -313,16 +312,6 @@ def ssm_state_dtype(server_args: Any) -> str:
 def handle_linear_attn_backend(server_args: Any):
     cfg = resolving_view(server_args)
     import torch
-
-    if (
-        cfg.enable_linear_attn_batch_invariant
-        and hybrid_kda_config(model_config_of(server_args)) is None
-    ):
-        # Without a KDA layer the flag would only change prefill scheduling.
-        raise ValueError(
-            "--enable-linear-attn-batch-invariant needs a model with KDA linear "
-            "attention; this model has none."
-        )
 
     # ReplaySSM-spec builds a float32 state unless --mamba-ssm-dtype picks
     # one; settle it before the defaults and checks below read the dtype.

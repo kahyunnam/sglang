@@ -30,9 +30,38 @@ KDA_BATCH_INVARIANT_CHUNK = 16
 KDA_BATCH_INVARIANT_HEAD_DIM = 128
 KDA_BATCH_INVARIANT_ARCHS = ((10, 0), (10, 3), (10, 7))
 _FLASHINFER_REQUIREMENT = (
-    "a FlashInfer build with the batch-invariant KDA class kda.bf16.c16 "
-    "(flashinfer.recurrent_kda(batch_invariant=True))"
+    "FlashInfer's batch-invariant KDA class kda.bf16.c16 "
+    "(flashinfer.recurrent_kda(batch_invariant=True), flashinfer_python >= 0.7.6)"
 )
+
+
+def kda_batch_invariant_class_missing_reason() -> Optional[str]:
+    """Why the installed FlashInfer cannot run the class here, or None when it can."""
+    capability = (
+        torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+    )
+    if capability not in KDA_BATCH_INVARIANT_ARCHS:
+        return f"a GPU outside SM100, SM103 and SM107 ({capability})"
+    try:
+        from flashinfer import recurrent_kda  # noqa: F401
+        from flashinfer.batch_invariant import fingerprint
+        from flashinfer.batch_invariant.kda.api import (  # noqa: F401
+            recurrent_kda_batch_invariant_extend,
+            recurrent_kda_batch_invariant_reset,
+        )
+        from flashinfer.batch_invariant.kda.spec import heads_supported  # noqa: F401
+
+        fingerprint("recurrent_kda")
+    except (ImportError, OSError, AttributeError, ValueError, KeyError) as exc:
+        return f"a FlashInfer without {_FLASHINFER_REQUIREMENT} ({exc})"
+    return None
+
+
+def kda_batch_invariant_heads_supported(num_heads: int) -> bool:
+    """FlashInfer states the head counts its pinned prefill route carries."""
+    from flashinfer.batch_invariant.kda.spec import heads_supported
+
+    return bool(heads_supported(num_heads))
 
 
 # Bytes FlashInfer keeps per (slot, head) beside the pool: a bf16 copy of the
@@ -74,6 +103,7 @@ def kda_batch_invariant_unsupported_reason(
     head_v_dim: int,
     lower_bound: Optional[float],
     state_dtype: torch.dtype,
+    activation_dtype: torch.dtype,
 ) -> Optional[str]:
     """Why a KDA layer is outside the class, or None when it is covered."""
     if (
@@ -96,6 +126,8 @@ def kda_batch_invariant_unsupported_reason(
         )
     if state_dtype != torch.float32:
         return f"a {state_dtype} recurrent state; the class needs float32"
+    if activation_dtype != torch.bfloat16:
+        return f"{activation_dtype} activations; the class needs bfloat16"
     return None
 
 
@@ -150,7 +182,6 @@ class FlashInferKDABatchInvariantKernel(LinearAttnKernelBase):
     """KDA prefill, chunked prefill and decode on FlashInfer's batch-invariant class."""
 
     supports_track_state_snapshot = True
-    supports_safe_gate = True
     supports_safe_gate_decode = True
 
     def __init__(self, state_chunk_size: int):
@@ -176,14 +207,12 @@ class FlashInferKDABatchInvariantKernel(LinearAttnKernelBase):
             self.fingerprint = fingerprint("recurrent_kda")
         except (ImportError, ValueError, KeyError) as exc:
             raise RuntimeError(
-                f"--enable-linear-attn-batch-invariant needs {_FLASHINFER_REQUIREMENT}: "
-                f"{exc}"
+                f"batch-invariant KDA needs {_FLASHINFER_REQUIREMENT}: {exc}"
             ) from exc
         self._recurrent_kda = recurrent_kda
         self._append = recurrent_kda_batch_invariant_extend
         self._reset = recurrent_kda_batch_invariant_reset
         self._state_chunk_size = state_chunk_size
-        self._checked_head_counts: set[int] = set()
         self._gate_cache: dict = {}
         # (pool address, slot) -> tokens the slot holds after its last extend;
         # the only state an extend that starts inside a chunk may continue.
@@ -194,49 +223,11 @@ class FlashInferKDABatchInvariantKernel(LinearAttnKernelBase):
         if ssm_states.dtype != torch.float32 or not ssm_states.is_contiguous():
             raise ValueError(
                 "batch-invariant KDA needs a contiguous float32 recurrent state pool; "
-                f"got {ssm_states.dtype}, strides {tuple(ssm_states.stride())} "
-                "(use --mamba-ssm-dtype float32 and a static, non-unified state pool)"
+                f"got {ssm_states.dtype}, strides {tuple(ssm_states.stride())}"
             )
-        self._check_head_count(
-            num_heads=ssm_states.shape[1], device=ssm_states.device
-        )
         self._reset(
             ssm_states, torch.zeros(1, dtype=torch.int32, device=ssm_states.device)
         )
-
-    def _check_head_count(self, *, num_heads: int, device: torch.device) -> None:
-        """Raise unless the installed FlashInfer runs the class at this head count."""
-        if num_heads in self._checked_head_counts:
-            return
-        from flashinfer.batch_invariant import BatchInvariantUnsupportedError
-
-        dim = KDA_BATCH_INVARIANT_HEAD_DIM
-        rows = torch.zeros(1, 1, num_heads, dim, dtype=torch.bfloat16, device=device)
-        # The head counts the class covers are FlashInfer's to state;
-        # one decode step on a scratch pool is the only public way to ask.
-        try:
-            self._recurrent_kda(
-                q=rows,
-                k=rows,
-                v=rows,
-                g=rows,
-                beta=rows[..., 0].contiguous(),
-                A_log=torch.zeros(num_heads, device=device),
-                dt_bias=torch.zeros(num_heads * dim, device=device),
-                initial_state=torch.zeros(1, num_heads, dim, dim, device=device),
-                use_qk_l2norm_in_kernel=True,
-                use_gate_in_kernel=True,
-                lower_bound=-1.0,
-                beta_is_logit=True,
-                batch_invariant=True,
-            )
-        except BatchInvariantUnsupportedError as exc:
-            raise ValueError(
-                "--enable-linear-attn-batch-invariant: the installed FlashInfer "
-                f"refused the class for this model ({num_heads} KDA heads per "
-                f"rank): {exc}"
-            ) from exc
-        self._checked_head_counts.add(num_heads)
 
     def _gate_params(self, A_log: torch.Tensor, dt_bias: torch.Tensor):
         key = (id(A_log), id(dt_bias))

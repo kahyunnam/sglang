@@ -1045,9 +1045,8 @@ def mamba_prefill_chunk_grid(tree_cache: Optional[BasePrefixCache] = None) -> in
     behind the checkpoints (`windows_retire_behind_checkpoints`): a chunk below
     the checkpoint grid takes none, so every cut lands on that grid. Under
     deterministic inference (`deterministic_cuts_on_grid`) every cut lands on
-    the kernel chunk grid, and so do the cuts of the batch-invariant KDA kernel,
-    which can only snapshot a state on its 16-token grid. A PrefillAdder built
-    before the server config is published, as in unit tests, leaves the cut.
+    the kernel chunk grid. A PrefillAdder built before the server config is
+    published, as in unit tests, leaves the cut.
     """
     ctx = get_context()
     if not (
@@ -1061,8 +1060,6 @@ def mamba_prefill_chunk_grid(tree_cache: Optional[BasePrefixCache] = None) -> in
         if windows_retire_behind_checkpoints(tree_cache):
             return mamba_checkpoint_grid(tree_cache.page_size)
     if deterministic_cuts_on_grid(tree_cache):
-        return mamba_cache_chunk_size()
-    if get_exec().mamba.enable_linear_attn_batch_invariant:
         return mamba_cache_chunk_size()
     return 1
 
@@ -1127,10 +1124,6 @@ class PrefillAdder:
         self.strict_chunk_grid = (
             self.windows_retire_behind_checkpoints
             or deterministic_cuts_on_grid(tree_cache)
-            or (
-                self.mamba_chunk_grid > 1
-                and get_exec().mamba.enable_linear_attn_batch_invariant
-            )
         )
         self.prefill_tile_block_m = prefill_tile_block_m
         self.tree_cache = tree_cache

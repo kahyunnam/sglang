@@ -1,5 +1,8 @@
 """Batch-invariant FlashInfer KDA: decode, prefill and chunked prefill give one set of bits."""
 
+import types
+from unittest import mock
+
 import pytest
 import torch
 
@@ -22,14 +25,26 @@ pytest.importorskip(
     reason="FlashInfer build lacks the batch-invariant KDA class",
 )
 
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (  # noqa: E402
     HybridLinearAttnBackend,
+)
+from sglang.srt.layers.attention.linear import (  # noqa: E402
+    kda_batch_invariant as kda_policy,
 )
 from sglang.srt.layers.attention.linear.kda_backend import (  # noqa: E402
     KDAAttnBackend,
 )
 from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_batch_invariant import (  # noqa: E402
     FlashInferKDABatchInvariantKernel,
+    kda_batch_invariant_heads_supported,
+)
+from sglang.srt.layers.attention.linear.selection import (  # noqa: E402
+    LinearAttnFamily,
+    LinearAttnLaunch,
+    LinearAttnModelFacts,
+    LinearAttnPlatformFacts,
+    select_linear_attn_backends,
 )
 from sglang.srt.model_executor.forward_context import (  # noqa: E402
     ForwardContext,
@@ -39,7 +54,9 @@ from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.runtime_context import (  # noqa: E402
     get_exec,
     get_memory,
+    get_model,
     get_parallel,
+    get_spec,
 )
 from sglang.test.kits.attention_unittest.attention_methods.kda_attention import (  # noqa: E402
     KDAAttentionCase,
@@ -49,6 +66,9 @@ from sglang.test.kits.attention_unittest.attention_methods.kda_attention import 
 from sglang.test.test_utils import CustomTestCase  # noqa: E402
 
 HEADS, DIM, SLOTS, STATE_CHUNK = 4, 128, 12, 64
+SAFE_GATE_KDA = LinearAttnModelFacts(
+    family=LinearAttnFamily.KDA, kda_gate_lower_bound=-5.0
+)
 DEVICE = "cuda"
 
 
@@ -383,15 +403,35 @@ class _BackendHarness:
             runner_batch_size=6,
         )
         self.fixture.actual_module.attn.lower_bound = -5.0
+        # The launch that selects the class: deterministic inference on a
+        # safe-gate KDA model, linear-attention kernels left at their defaults.
         with (
-            get_exec().mamba.override(enable_linear_attn_batch_invariant=True),
+            get_exec().deterministic.override(enable_deterministic_inference=True),
             get_memory().override(disable_radix_cache=True),
+            mock.patch.object(
+                kda_policy, "linear_attn_model_facts", return_value=SAFE_GATE_KDA
+            ),
+            mock.patch.object(
+                self.fixture.runner.model_config,
+                "dtype",
+                torch.bfloat16,
+                create=True,
+            ),
         ):
-            self.fixture.backend = HybridLinearAttnBackend(
-                self.fixture.backend.full_attn_backend,
-                KDAAttnBackend(self.fixture.runner),
-                full_attn_layers=[],
+            backends = select_linear_attn_backends(
+                launch=LinearAttnLaunch.from_published(),
+                model=LinearAttnModelFacts(family=LinearAttnFamily.OTHER),
+                platform=LinearAttnPlatformFacts.probe(),
             )
+            with get_model().override(linear_attn_backends=backends):
+                kda_backend = KDAAttnBackend(self.fixture.runner)
+        assert isinstance(
+            kda_backend.kernel_dispatcher.decode_kernel,
+            FlashInferKDABatchInvariantKernel,
+        )
+        self.fixture.backend = HybridLinearAttnBackend(
+            self.fixture.backend.full_attn_backend, kda_backend, full_attn_layers=[]
+        )
         self.cache = (
             self.fixture.runner.req_to_token_pool.mamba_pool.mamba2_layer_cache(0)
         )
@@ -533,23 +573,49 @@ def test_backend_prefix_checkpoint_restores_bitwise(harness):
     )[0]
     assert torch.equal(resumed, reference[128:])
 
-def test_head_count_outside_the_flashinfer_class_is_refused(kernel):
-    """The class's head counts are FlashInfer's; a pool it does not cover never registers."""
-    pool = torch.zeros(2, 20, DIM, DIM, device=DEVICE)
-    with pytest.raises(ValueError, match=r"\(20 KDA heads per rank\)"):
-        kernel.register_state_pool(pool)
+
+def test_a_launch_outside_the_class_keeps_the_triton_kernels(harness):
+    """A deterministic server the class cannot serve still starts, on the
+    Triton kernels."""
+
+    def build(heads=BACKEND_HEADS, facts=SAFE_GATE_KDA, dtype=torch.bfloat16):
+        with (
+            get_exec().deterministic.override(enable_deterministic_inference=True),
+            get_memory().override(disable_radix_cache=True),
+            mock.patch.object(
+                kda_policy, "linear_attn_model_facts", return_value=facts
+            ),
+        ):
+            return kda_policy.create_kda_batch_invariant_kernel(
+                model_config=types.SimpleNamespace(dtype=dtype),
+                state_chunk_size=STATE_CHUNK,
+                temporal=torch.zeros(1, 2, heads, DIM, DIM, device=DEVICE),
+                pool_layers=[0],
+                enable_unified_memory=False,
+            )
+
+    assert isinstance(build(), FlashInferKDABatchInvariantKernel)
+    assert build(heads=20) is None
+    assert build(facts=LinearAttnModelFacts(family=LinearAttnFamily.KDA)) is None
+    assert build(dtype=torch.float16) is None
+    with get_spec().override(speculative_algorithm="EAGLE"):
+        assert build() is None
+    with envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(False):
+        assert build() is None
+
+
+def test_kimi_k3_and_ling_head_counts_are_inside_the_class():
+    """Kimi K3 has 96 KDA heads (12 per rank at TP 8, 6 at TP 16) and Ling 32 or
+    64; a FlashInfer whose class drops one of them would silently fall back."""
+    for heads in (96, 12, 6, 64, 32):
+        assert kda_batch_invariant_heads_supported(heads), heads
+    assert not kda_batch_invariant_heads_supported(20)
 
 
 def test_decode_equals_prefill_at_the_kimi_k3_head_count(kernel):
     """96 heads (Kimi-K3 at TP 1): mixed-batch decode rows are the request's prefill rows."""
     heads = 96
-    try:
-        pool = _new_pool(kernel, heads)
-    except ValueError as exc:
-        # Only FlashInfer's own refusal of this head count is a reason to skip.
-        if f"does not support {heads} heads" not in str(exc):
-            raise
-        pytest.skip(f"this FlashInfer build does not cover {heads} heads: {exc}")
+    pool = _new_pool(kernel, heads)
     generator = torch.Generator(device=DEVICE).manual_seed(9)
     gates = dict(
         A_log=torch.randn(heads, device=DEVICE, generator=generator) * 0.2,
