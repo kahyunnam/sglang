@@ -29,6 +29,8 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
 KDA_BATCH_INVARIANT_CHUNK = 16
 KDA_BATCH_INVARIANT_HEAD_DIM = 128
 KDA_BATCH_INVARIANT_ARCHS = ((10, 0), (10, 3), (10, 7))
+# Leading fp32 values of a boundary state that identify it (FlashInfer's stamp width).
+_STAMP_VALUES = 8
 _FLASHINFER_REQUIREMENT = (
     "FlashInfer's batch-invariant KDA class kda.bf16.c16 "
     "(flashinfer.recurrent_kda(batch_invariant=True), flashinfer_python >= 0.7.6)"
@@ -203,20 +205,23 @@ class FlashInferKDABatchInvariantKernel(LinearAttnKernelBase):
                 recurrent_kda_batch_invariant_extend,
                 recurrent_kda_batch_invariant_reset,
             )
+            from flashinfer.batch_invariant.kda.pool import get_pool
 
             self.fingerprint = fingerprint("recurrent_kda")
-        except (ImportError, ValueError, KeyError) as exc:
+        except (ImportError, AttributeError, ValueError, KeyError) as exc:
             raise RuntimeError(
                 f"batch-invariant KDA needs {_FLASHINFER_REQUIREMENT}: {exc}"
             ) from exc
         self._recurrent_kda = recurrent_kda
         self._append = recurrent_kda_batch_invariant_extend
         self._reset = recurrent_kda_batch_invariant_reset
+        self._side_state = get_pool
         self._state_chunk_size = state_chunk_size
         self._gate_cache: dict = {}
-        # (pool address, slot) -> tokens the slot holds after its last extend;
-        # the only state an extend that starts inside a chunk may continue.
-        self._extend_end: dict[tuple[int, int], int] = {}
+        # (pool address, slot) -> tokens the slot holds after its last extend and,
+        # when that is inside a chunk, the stamp of its boundary state; the only
+        # state an extend that starts inside a chunk may continue.
+        self._extend_end: dict[tuple[int, int], tuple[int, Optional[torch.Tensor]]] = {}
 
     def register_state_pool(self, ssm_states: torch.Tensor) -> None:
         """Create FlashInfer's side state for a pool; must run outside a graph capture."""
@@ -233,12 +238,15 @@ class FlashInferKDABatchInvariantKernel(LinearAttnKernelBase):
         key = (id(A_log), id(dt_bias))
         cached = self._gate_cache.get(key)
         if cached is None:
+            # The entry holds the source tensors, so their ids cannot be reused.
             cached = (
                 A_log.reshape(-1).float().contiguous(),
                 dt_bias.reshape(-1).float().contiguous(),
+                A_log,
+                dt_bias,
             )
             self._gate_cache[key] = cached
-        return cached
+        return cached[:2]
 
     def decode(
         self,
@@ -342,7 +350,7 @@ class FlashInferKDABatchInvariantKernel(LinearAttnKernelBase):
         slots = cache_indices.to(torch.int32)
         slot_list = slots.tolist()
         self._check_continuations(
-            pool=ssm_states.data_ptr(),
+            ssm_states=ssm_states,
             segments=first,
             slot_list=slot_list,
             prefix_lens=prefix_lens,
@@ -354,9 +362,11 @@ class FlashInferKDABatchInvariantKernel(LinearAttnKernelBase):
         self._snapshot(track_state, ssm_states, slots, track_chunks, at_start=False)
         output = self._run_phase(segments=second, output=output, **run)
 
-        pool = ssm_states.data_ptr()
-        for slot, prefix, length in zip(slot_list, prefix_lens, extend_lens):
-            self._extend_end[(pool, slot)] = prefix + length
+        self._record_extend_end(
+            ssm_states=ssm_states,
+            slot_list=slot_list,
+            ends=[p + n for p, n in zip(prefix_lens, extend_lens)],
+        )
         if output is None:
             output = torch.empty_like(rows[2])
         output = output.unsqueeze(0)
@@ -379,25 +389,68 @@ class FlashInferKDABatchInvariantKernel(LinearAttnKernelBase):
                 0, index, ssm_states.index_select(0, slots.long()[index])
             )
 
+    @staticmethod
+    def _stamps(ssm_states: torch.Tensor, slot_list: list[int]) -> torch.Tensor:
+        # int32 [len(slot_list), heads, 8]: the first values of each boundary state.
+        index = torch.tensor(slot_list, dtype=torch.int64, device=ssm_states.device)
+        return ssm_states[index, :, 0, :_STAMP_VALUES].contiguous().view(torch.int32)
+
+    def _record_extend_end(
+        self, *, ssm_states: torch.Tensor, slot_list: list[int], ends: list[int]
+    ) -> None:
+        pool = ssm_states.data_ptr()
+        open_slots = [
+            slot
+            for slot, end in zip(slot_list, ends)
+            if end % KDA_BATCH_INVARIANT_CHUNK
+        ]
+        stamps = dict(
+            zip(open_slots, self._stamps(ssm_states, open_slots).unbind(0))
+            if open_slots
+            else ()
+        )
+        for slot, end in zip(slot_list, ends):
+            self._extend_end[(pool, slot)] = (end, stamps.get(slot))
+
     def _check_continuations(
         self,
         *,
-        pool: int,
+        ssm_states: torch.Tensor,
         segments: list[KDABatchInvariantSegment],
         slot_list: list[int],
         prefix_lens: list[int],
     ) -> None:
-        for segment in segments:
-            prefix = prefix_lens[segment.row]
-            if segment.at_boundary:
-                continue
-            if self._extend_end.get((pool, slot_list[segment.row])) != prefix:
-                raise RuntimeError(
-                    "batch-invariant KDA cannot resume a request at token "
-                    f"{prefix}: inside a 16-token chunk a slot can only continue "
-                    "its own previous prefill, and this state was restored, "
-                    "copied or advanced by decode steps since"
-                )
+        pool = ssm_states.data_ptr()
+        resumed = [s.row for s in segments if not s.at_boundary]
+        if not resumed:
+            return
+        recorded = [self._extend_end.get((pool, slot_list[row])) for row in resumed]
+        unchanged = all(
+            entry is not None and entry[0] == prefix_lens[row]
+            for row, entry in zip(resumed, recorded)
+        )
+        if unchanged:
+            # Decode steps (also replayed from a CUDA graph) and state copies leave
+            # no host trace: compare the open-row count and the boundary state.
+            slots = [slot_list[row] for row in resumed]
+            index = torch.tensor(slots, dtype=torch.int64, device=ssm_states.device)
+            open_rows = torch.tensor(
+                [prefix_lens[row] % KDA_BATCH_INVARIANT_CHUNK for row in resumed],
+                dtype=torch.int32,
+                device=ssm_states.device,
+            )
+            count_ok = self._side_state(ssm_states).cnt[index] == open_rows[:, None]
+            stamp_ok = self._stamps(ssm_states, slots) == torch.stack(
+                [entry[1] for entry in recorded]
+            )
+            unchanged = bool(count_ok.all()) and bool(stamp_ok.all())
+        if not unchanged:
+            raise RuntimeError(
+                "batch-invariant KDA cannot resume a request at tokens "
+                f"{[prefix_lens[row] for row in resumed]}: inside a 16-token chunk "
+                "a slot can only continue its own previous prefill, and a state "
+                "was restored, copied or advanced by decode steps since"
+            )
 
     def _run_phase(
         self,

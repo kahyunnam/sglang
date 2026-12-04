@@ -322,11 +322,23 @@ def test_resume_inside_a_chunk_from_a_foreign_state_is_refused(kernel, gates):
     sequence = _sequence(41, 40)
     _extend(kernel, pool, gates, [_rows(sequence, 0, 10)], [5], [0])
     _decode(kernel, pool, gates, [_rows(sequence, 10, 11)], [5])
-    for slot, prefix in ((5, 11), (6, 10)):
+    # Slot 5 is at token 11 and its recorded prefill ended at 10; slot 6 is foreign.
+    for slot, prefix in ((5, 11), (5, 10), (6, 10)):
         with pytest.raises(RuntimeError, match="continue its own previous prefill"):
             _extend(
                 kernel, pool, gates, [_rows(sequence, prefix, 40)], [slot], [prefix]
             )
+    # 16 decode steps bring the open-row count back to 10 on another boundary state.
+    for position in range(11, 26):
+        _decode(kernel, pool, gates, [_rows(sequence, position, position + 1)], [5])
+    with pytest.raises(RuntimeError, match="continue its own previous prefill"):
+        _extend(kernel, pool, gates, [_rows(sequence, 10, 40)], [5], [10])
+    # A state copied over a slot whose prefill stopped inside a later chunk.
+    _extend(kernel, pool, gates, [_rows(sequence, 0, 20)], [7], [0])
+    _extend(kernel, pool, gates, [_sequence(42, 40)], [8], [0])
+    pool[7].copy_(pool[8])
+    with pytest.raises(RuntimeError, match="continue its own previous prefill"):
+        _extend(kernel, pool, gates, [_rows(sequence, 20, 40)], [7], [20])
 
 
 def test_decode_cuda_graph_replay_skips_padded_rows(kernel, gates):
